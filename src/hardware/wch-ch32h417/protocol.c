@@ -85,10 +85,20 @@ static const uint64_t adc_samplerates[] = {
 static uint8_t resp_buffer[PACKET_SIZE_IN];
 static int resp_len = 0;
 
+/*
+ * 命令通道的“写 + 等响应”必须整体互斥，见 dev_context::cmd_mutex。
+ *
+ * 只有一个命令在途时，设备响应必然属于它；否则（例如数据回调在会话
+ * 运行线程里发停止命令、等待响应期间会话被收尾、应用随即在同一线程
+ * 发起下一次采集）两边会互相吃掉对方的响应，表现为后续命令超时、
+ * “第二次采集起不来”。这里用递归锁，允许已持有锁的调用链嵌套。
+ */
 SR_PRIV int ch32h417_send_command(struct sr_dev_inst *sdi,
 							   uint8_t cmd, uint8_t len, const uint8_t *data)
 {
+	struct dev_context *devc = sdi ? sdi->priv : NULL;
 	uint8_t out_buffer[PACKET_SIZE_OUT] = {0};
+	int ret;
 
 	if (len > (PACKET_SIZE_OUT - 2))
 	{
@@ -101,7 +111,13 @@ SR_PRIV int ch32h417_send_command(struct sr_dev_inst *sdi,
 	if (len > 0 && data)
 		memcpy(&out_buffer[2], data, len);
 
-	if (ch32_usb_cmd_write(sdi, out_buffer, PACKET_SIZE_OUT) != SR_OK)
+	if (devc)
+		g_rec_mutex_lock(&devc->cmd_mutex);
+	ret = ch32_usb_cmd_write(sdi, out_buffer, PACKET_SIZE_OUT);
+	if (devc)
+		g_rec_mutex_unlock(&devc->cmd_mutex);
+
+	if (ret != SR_OK)
 	{
 		sr_err("Command 0x%02x send failed.", cmd);
 		return SR_ERR;
@@ -115,9 +131,17 @@ SR_PRIV int ch32h417_send_command(struct sr_dev_inst *sdi,
 SR_PRIV int ch32h417_receive_response(struct sr_dev_inst *sdi,
 								   uint8_t expected_cmd, uint8_t *data, int *len)
 {
+	struct dev_context *devc = sdi ? sdi->priv : NULL;
 	int got = 0;
+	int ret;
 
-	if (ch32_usb_cmd_read(sdi, resp_buffer, PACKET_SIZE_IN, &got) != SR_OK)
+	if (devc)
+		g_rec_mutex_lock(&devc->cmd_mutex);
+	ret = ch32_usb_cmd_read(sdi, resp_buffer, PACKET_SIZE_IN, &got);
+	if (devc)
+		g_rec_mutex_unlock(&devc->cmd_mutex);
+
+	if (ret != SR_OK)
 	{
 		sr_err("Command response read failed.");
 		return SR_ERR;
@@ -438,6 +462,11 @@ static void send_stop_command(const struct sr_dev_inst *sdi)
 	int ret = -1;
 	struct dev_context *devc = sdi->priv;
 
+	/* 停止命令在结束采集时可能和“重新开始采集”撞车（应用在会话停止
+	 * 回调里立刻发下一轮 sr_session_start）；谁先拿到命令通道谁发完
+	 * 再放锁，中间不插队。 */
+	g_rec_mutex_lock(&devc->cmd_mutex);
+
 	/* 发送停止命令 */
 	if (devc->mode == MODE_LOGIC_ANALYZER)
 	{
@@ -455,6 +484,8 @@ static void send_stop_command(const struct sr_dev_inst *sdi)
 			sr_warn("Failed to send stop ADC command on finish.");
 		}
 	}
+
+	g_rec_mutex_unlock(&devc->cmd_mutex);
 	
 	/* 注：原 CH375 的"清除缓冲上传缓存"在 libusb 路径下由
 	 * ch32_usb_stream_stop() 统一处理（在 finish_acquisition 中调用），
@@ -494,6 +525,8 @@ SR_PRIV struct dev_context *ch32h417_dev_new(void)
 	devc->buffer_size = BUFFER_UPLOAD_SIZE;
 
 	g_mutex_init(&devc->mutex);
+
+	g_rec_mutex_init(&devc->cmd_mutex);
 
 	return devc;
 }
@@ -574,7 +607,17 @@ static int acquisition_check_cb(int fd, int revents, void *cb_data)
 	if (should_stop) {
 		sr_dbg("acquisition_check_cb: thread requested stop");
 		sr_dev_acquisition_stop(sdi);
-		return G_SOURCE_REMOVE;
+
+		/* 收尾做完之后再显式摘掉本定时器源。
+		 *
+		 * 不能用 return G_SOURCE_REMOVE：G_SOURCE_REMOVE 与 FALSE 同值，
+		 * fd_source_dispatch() 会把它当 keep=FALSE 处理，源被隐式销毁，
+		 * finalize → sr_session_source_destroyed 在“事件源已经摘空”时
+		 * 又装一次 stop_check_later()，一次停止就冒出两条收尾路径。
+		 * 走 sr_session_source_remove() 才是标准的「从登记表摘掉」，
+		 * 顺序确定、只触发一次。 */
+		sr_session_source_remove(sdi->session, -1);
+		return G_SOURCE_CONTINUE;
 	}
 
 	return G_SOURCE_CONTINUE;
@@ -950,61 +993,77 @@ check_trigger:
 			}
 		}
 		if (frame_ended && final_frame) {
-			send_stop_command(sdi);
-
+			/* 不要在这里发停止命令、也不要清 acq_aborted：这里跑在会话
+			 * 运行线程的 transfer 回调里，libusb 事件处理正外于栈上。
+			 * 发停止命令会重入 libusb_handle_events_*（尤其是 0xA3 超时 /
+			 * 设备离线时），把会话提前跑完——“不能重新开始运行中的会话”。
+			 * 只置 acq_aborted，由 acquisition_check_cb 在主循环轮次里
+			 * 统一走停止路径（会发停止命令并等待响应）。 */
 			g_mutex_lock(&devc->mutex);
 			devc->acq_aborted = TRUE;
 			g_mutex_unlock(&devc->mutex);
+			sr_dbg("stream data: frame limit reached, asking session to stop");
 			return;
 		}
 	}
 }
 
-/* 结束采集 */
+/*
+ * 结束采集。
+ *
+ * 调用点只有两处，且都在会话上下文（会话主循环）里，不在 libusb 的
+ * transfer 回调栈上：
+ *   - acquisition_check_cb（acq_aborted 后 5 ms 内）
+ *   - sr_session_stop() → session_stop_sync()
+ * 所以这里可以同步发命令、同步等 transfer 回收。
+ *
+ * 顺序有硬性要求：
+ *   1) 先发 0xA3 停设备。设备在采集中会把缓存剩余数据一次性灌出来，
+ *      先断流就再也等不到停止命令的响应，而且会让下一次采集的 bulk OUT
+ *      排在残余数据后面直到超时。
+ *   2) 再停流：取消在途 transfer 并等它们回调完（fd2aa1e7 的 UAF 修复）。
+ *   3) 然后把本驱动登记的 USB 事件源从会话登记表里摘掉——会话只在
+ *      “登记表变空”时才会挂 stop_check_later()，这是收会话的唯一入口。
+ *      先停流再摘源：停流期间还要靠这个源（或这里的自泵）把取消回调
+ *      派发完。
+ *   4) 最后发 DF_END。
+ * 定时器源由 acquisition_check_cb 在返回前自己摘（见那里的注释）。
+ */
 static void finish_acquisition(struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc;
+	struct dev_context *devc = sdi->priv;
 
-	devc = sdi->priv;
-
-	/* 发送停止命令和结束包 */
+	/* 1) 停设备 */
 	send_stop_command(sdi);
 
-	/* 移除定时器回调 */
-	sr_session_source_remove(sdi->session, -1);
-
-	/* 停止流式采集：取消并回收所有在途 bulk transfer */
 	g_mutex_lock(&devc->mutex);
 	devc->acq_aborted = TRUE;
 	g_mutex_unlock(&devc->mutex);
 
-	ch32_usb_stream_stop(sdi);
+	/* 2) 停流并回收在途 transfer（最多等 1s，超时宁可泄漏不 UAF） */
+	ch32_usb_stream_stop(sdi, TRUE);
 
-	/* 移除 USB 事件源（若已注册） */
-	usb_source_remove(sdi->session, devc->sr_ctx);
-	
+	/* 3) 摘掉 USB 事件源：登记表变空后会话才会收尾 */
+	if (devc->sr_ctx)
+		usb_source_remove(sdi->session, devc->sr_ctx);
+
+	/* 4) 结束包 */
 	std_session_send_df_end(sdi);
 
-	sr_dbg("finish_acquisition: usb stream stopped");
-
-	if (devc->stl)
-	{
+	if (devc->stl) {
 		soft_trigger_logic_free(devc->stl);
 		devc->stl = NULL;
 	}
-
-	if (devc->logic_buffer)
-	{
+	if (devc->logic_buffer) {
 		g_free(devc->logic_buffer);
 		devc->logic_buffer = NULL;
 	}
-
-	if (devc->analog_buffer)
-	{
+	if (devc->analog_buffer) {
 		g_free(devc->analog_buffer);
 		devc->analog_buffer = NULL;
 	}
-	sr_dbg("finish_acquisition function done");
+
+	sr_dbg("finish_acquisition done");
 }
 
 static void ch32h417_flush_cmd_endpoint(const struct sr_dev_inst *sdi)
@@ -1012,7 +1071,11 @@ static void ch32h417_flush_cmd_endpoint(const struct sr_dev_inst *sdi)
 	/* 清空 EP1 IN 上设备端尚未被取走的命令响应残留。
 	 * （WeActStudio 的 ch32h417_flush_cmd_endpoint 补丁，改用 libusb
 	 *  短超时读实现，见 ch32_usb_cmd_flush()。） */
+	struct dev_context *devc = sdi->priv;
+
+	g_rec_mutex_lock(&devc->cmd_mutex);
 	ch32_usb_cmd_flush((struct sr_dev_inst *)sdi);
+	g_rec_mutex_unlock(&devc->cmd_mutex);
 	g_usleep(1000);
 }
 
@@ -1027,6 +1090,10 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 	int ret;
 
 	devc = sdi->priv;
+
+	/* acq_aborted 最先复位：数据回调（ch32h417_handle_stream_data）会置它，
+	 * 一旦复位得比这里晚，上一轮残留的延迟停止就会落到新一轮采集上，表现为
+	 * “采了一次却收不到数据”。 */
 	devc->sent_samples = 0;
 	devc->acq_aborted = FALSE;
 	devc->num_frames = 0;
@@ -1037,6 +1104,11 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 
 	/* 注：原 CH375 的"缓冲上传"配置在 libusb 路径下由
 	 * ch32_usb_stream_start()（异步 transfer 环）取代，见本函数末尾。 */
+
+	/* 下面整串“预停 → 设参数 → 启动”必须在同一个命令通道占用里发完：
+	 * 上一轮若还有结束路径在会话运行线程里发停止命令，先等它收尾，
+	 * 不能两边的请求/响应穿插。 */
+	g_rec_mutex_lock(&devc->cmd_mutex);
 
 	/* 配置通道 */
 	if (devc->mode == MODE_LOGIC_ANALYZER)
@@ -1140,6 +1212,8 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 			sizeof(float) * devc->limit_samples);
 	}
 
+	g_rec_mutex_unlock(&devc->cmd_mutex);
+
 	/* PXView 每次开始采集都会同步一份（可能为空的）trigger，于是
 	 * sr_session_trigger_get() 返回非 NULL 的空 GSList。原逻辑只看指针非空
 	 * 就进软触发分支并置 trigger_fired = FALSE，而空 trigger 永不匹配，结果是
@@ -1176,13 +1250,6 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 	}
 
 	g_mutex_lock(&devc->mutex);
-	devc->acq_aborted = TRUE;
-	g_mutex_unlock(&devc->mutex);
-
-	/* 幂等：若上一次采集仍在跑，先停掉 */
-	ch32_usb_stream_stop((struct sr_dev_inst *)sdi);
-
-	g_mutex_lock(&devc->mutex);
 	devc->acq_aborted = FALSE;
 	g_mutex_unlock(&devc->mutex);
 
@@ -1198,7 +1265,9 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 			return SR_ERR;
 		}
 	}
-	usb_source_add(sdi->session, devc->sr_ctx, 5, ch32_usb_event, (void *)sdi);
+	if (usb_source_add(sdi->session, devc->sr_ctx, 5, ch32_usb_event,
+			(void *)sdi) != SR_OK)
+		sr_err("Failed to register USB event source.");
 
 	std_session_send_df_header(sdi);
 

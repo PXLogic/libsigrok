@@ -192,6 +192,14 @@ struct dev_context {
 	/* 采集用的互斥锁（事件回调可能在其它线程触发） */
 	GMutex mutex;
 
+	/* 命令通道锁：ch32h417_send_command() 的“写 + 等响应”必须整体互斥。
+	 * 采集结束路径里，数据回调（会话运行线程）会直接发停止命令，而
+	 * 等待响应期间会话可能被收尾、应用随即发起下一次 sr_session_start()
+	 * （同一个 worker 线程，会再发 0xA3/0xA0）——两边的写和读若交错，
+	 * 响应就会被错的请求吃掉。递归锁：允许已持锁的调用链嵌套。 */
+	GRecMutex cmd_mutex;
+
+
 	void (*send_data_proc)(struct sr_dev_inst *sdi,
 		uint8_t *data, size_t length, size_t sample_width);
 };

@@ -468,7 +468,8 @@ static int dev_close(struct sr_dev_inst *sdi)
 
 	sr_info("Closing device %s", sdi->connection_id);
 
-	ch32_usb_stream_stop(sdi);
+	/* 关设备：不推 libusb 事件循环，取消回调不得再碰即将释放的 sdi。 */
+	ch32_usb_stream_stop(sdi, FALSE);
 	ch32_usb_close(sdi);
 
 	/* 释放 scan() 中 libusb_ref_device() 的引用。 */

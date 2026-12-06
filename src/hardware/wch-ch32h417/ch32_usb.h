@@ -61,7 +61,18 @@ SR_PRIV void ch32_usb_cmd_flush(struct sr_dev_inst *sdi);
 
 /* 流式采集：异步 bulk（EP2/EP3），收到数据回调 ch32h417_handle_stream_data() */
 SR_PRIV int ch32_usb_stream_start(struct sr_dev_inst *sdi, uint8_t ep);
-SR_PRIV int ch32_usb_stream_stop(struct sr_dev_inst *sdi);
+/* 停机 + 取消在途 transfer，等它们的回调走完。
+ * 会推动 libusb 事件循环，只能在主循环之外（开始/结束采集时）调用。 */
+/* 停流 + 取消在途 transfer。pump_events=TRUE 时由本函数推动 libusb 事件循环
+ * 等回调回收（只能在会话上下文、非 libusb 回调栈上调用）；关闭设备时传 FALSE，
+ * 避免取消回调访问即将被 std_dev_clear() 释放的 sdi。 */
+SR_PRIV int ch32_usb_stream_stop(struct sr_dev_inst *sdi, gboolean pump_events);
+/* 数据通道致命错误：置 acq_aborted，交给会话侧走停止路径。
+ * 返回流是否仍在运行（FALSE 时回调不应再 resubmit）。 */
+SR_PRIV gboolean ch32_usb_stream_failed(struct sr_dev_inst *sdi,
+		const char *what, int status);
+/* 流是否在跑（不推动事件循环，可从任意线程调用）。 */
+SR_PRIV gboolean ch32_usb_stream_active(struct sr_dev_inst *sdi);
 
 /* 事件泵：作为 usb_source_add 的回调注册 */
 SR_PRIV int ch32_usb_event(int fd, int revents, void *cb_data);
