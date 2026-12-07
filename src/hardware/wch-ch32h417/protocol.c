@@ -1214,18 +1214,29 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 
 	g_rec_mutex_unlock(&devc->cmd_mutex);
 
-	/* PXView 每次开始采集都会同步一份（可能为空的）trigger，于是
-	 * sr_session_trigger_get() 返回非 NULL 的空 GSList。原逻辑只看指针非空
-	 * 就进软触发分支并置 trigger_fired = FALSE，而空 trigger 永不匹配，结果是
-	 * 第二次及以后的采集一包数据都不发（实测只有首次采集有数据）。
-	 * 这里：1) 每次采集重置 sent_samples / num_frames，避免沿用上一轮残值；
-	 *       2) trigger 为空列表时视为无触发，直接 trigger_fired = TRUE。 */
+	/* 每轮采集都从干净状态开始（两行与函数开头重复，保留为防御） */
 	devc->sent_samples = 0;
 	devc->num_frames = 0;
 
-	/* 设置触发 */
+	/* 设置触发。
+	 *
+	 * sr_session_trigger_get() 返回 struct sr_trigger *（{char *name;
+	 * GSList *stages}），不是 GSList。因此判空必须看 trigger->stages：
+	 * 曾经用过的 g_slist_length(trigger) > 0 把 sr_trigger 的地址当链表
+	 * 节点解引用（实测 GLib 2.90 下空 trigger 得 1、单 stage 得 2），
+	 * 判据恒真，是类型误用。此处与 kingst-la2016 采用同一判据。
+	 *
+	 * 注意当前并不改变实机行为：应用在没有配置触发时调用的是
+	 * sr_session_trigger_set(session, NULL)（sessionstatecontext.cpp），
+	 * 所以 trigger 本身为 NULL，两种写法都在第一个 && 处短路，走 else。
+	 * 只有在“传入非 NULL 但 stages == NULL 的 trigger 对象”时，旧判据
+	 * 才真正失效——那时旧代码会进软触发分支并置 trigger_fired = FALSE，
+	 * 而空 trigger 永不匹配，结果是一包数据都不发；本判据不会。
+	 *
+	 * 另注：应用侧“第二轮及以后采集无数据”的真实成因是会话停止后
+	 * 收不了尾（见 feecf77c）以及会话线程完成标志竞态，与本判据无关。 */
 	if ((trigger = sr_session_trigger_get(sdi->session)) &&
-	    g_slist_length(trigger) > 0)
+	    trigger->stages)
 	{
 		int pre_trigger_samples = 0;
 		if (devc->limit_samples > 0)
