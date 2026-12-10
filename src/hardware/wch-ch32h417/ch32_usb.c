@@ -68,6 +68,7 @@ SR_PRIV int ch32_usb_close(struct sr_dev_inst *sdi)
 		libusb_close(usb->devhdl);
 		usb->devhdl = NULL;
 	}
+
 	return SR_OK;
 }
 
@@ -87,9 +88,26 @@ SR_PRIV int ch32_usb_cmd_write(struct sr_dev_inst *sdi, uint8_t *buf, int len)
 	ret = libusb_bulk_transfer(usb->devhdl, CH32_EP_CMD_OUT,
 			buf, len, &transferred, CH32_CMD_TIMEOUT_MS);
 	if (ret != 0) {
+		int clr;
+
 		sr_err("cmd write failed: %s", libusb_error_name(ret));
-		libusb_clear_halt(usb->devhdl, CH32_EP_CMD_OUT);
-		return SR_ERR;
+
+		/* 命令 OUT 超时只有两种可能：端点 STALL（清 halt 即可恢复），
+		 * 或设备端不再取数据。两种都先按“清 halt 再重试一次”处理：
+		 * 前者能立刻恢复，后者重试也只会再失败一次，代价可控。 */
+		clr = libusb_clear_halt(usb->devhdl, CH32_EP_CMD_OUT);
+		if (clr != 0)
+			sr_warn("clear_halt(OUT 0x%02x) failed: %s",
+					CH32_EP_CMD_OUT, libusb_error_name(clr));
+
+		transferred = 0;
+		ret = libusb_bulk_transfer(usb->devhdl, CH32_EP_CMD_OUT,
+				buf, len, &transferred, CH32_CMD_TIMEOUT_MS);
+		if (ret != 0) {
+			sr_dbg("cmd OUT retry failed: %s", libusb_error_name(ret));
+			return SR_ERR;
+		}
+		sr_dbg("cmd OUT recovered after clear_halt");
 	}
 	return SR_OK;
 }
@@ -146,7 +164,7 @@ static void LIBUSB_CALL ch32_receive_transfer(struct libusb_transfer *xfer)
 
 	devc = sdi->priv;
 
-	/* 停机后不再碰数据，只把 pending 减回去，让 ch32_usb_stream_stop()
+	/* 停机后不再碰数据，只把 pending 减回去，让 ch32_usb_stream_destroy()
 	 * 知道这个 transfer 的回调已经走完、可以安全释放。 */
 	g_mutex_lock(&devc->mutex);
 	if (!devc->stream.running) {
@@ -156,8 +174,18 @@ static void LIBUSB_CALL ch32_receive_transfer(struct libusb_transfer *xfer)
 	}
 	g_mutex_unlock(&devc->mutex);
 
-	if (xfer->status == LIBUSB_TRANSFER_COMPLETED && xfer->actual_length > 0)
-		ch32h417_handle_stream_data(sdi, xfer->buffer, xfer->actual_length);
+	/* 只把正常完成的 transfer 交给数据处理。取消 / 超时 / 出错都不算停机
+	 * 信号：采集进行中某一个 transfer 超时是很平常的（设备暂时没数据），
+	 * 拿它当“停止”会误停。设备真的停了由数据通道的传输错误来判定，
+	 * 见 ch32_usb_stream_failed()。 */
+	if (xfer->status == LIBUSB_TRANSFER_COMPLETED) {
+		if (xfer->actual_length > 0)
+			ch32h417_handle_stream_data(sdi, xfer->buffer,
+					xfer->actual_length);
+	} else {
+		if (!ch32_usb_stream_failed(sdi, "stream transfer", xfer->status))
+			return; /* 环已被销毁，pending 已减，别再 resubmit */
+	}
 
 	/* resubmit 必须和 stop 的“清 running + cancel”在同一把锁下串行化，
 	 * 否则会出现 stop 已经 cancel 完、回调又把 transfer 提交回去的漏网
@@ -196,13 +224,13 @@ SR_PRIV int ch32_usb_stream_start(struct sr_dev_inst *sdi, uint8_t ep)
 
 		buf = g_try_malloc(CH32_TRANSFER_SIZE);
 		if (!buf) {
-			ch32_usb_stream_stop(sdi);
+			ch32_usb_stream_stop(sdi, TRUE);
 			return SR_ERR_MALLOC;
 		}
 		xfer = libusb_alloc_transfer(0);
 		if (!xfer) {
 			g_free(buf);
-			ch32_usb_stream_stop(sdi);
+			ch32_usb_stream_stop(sdi, TRUE);
 			return SR_ERR_MALLOC;
 		}
 		libusb_fill_bulk_transfer(xfer, usb->devhdl, ep, buf,
@@ -218,14 +246,14 @@ SR_PRIV int ch32_usb_stream_start(struct sr_dev_inst *sdi, uint8_t ep)
 			devc->stream.xfer[i] = NULL;
 			libusb_free_transfer(xfer);
 			g_free(buf);
-			ch32_usb_stream_stop(sdi);
+			ch32_usb_stream_stop(sdi, TRUE);
 			return SR_ERR;
 		}
 	}
 	return SR_OK;
 }
 
-SR_PRIV int ch32_usb_stream_stop(struct sr_dev_inst *sdi)
+SR_PRIV int ch32_usb_stream_stop(struct sr_dev_inst *sdi, gboolean pump_events)
 {
 	struct dev_context *devc = sdi->priv;
 	unsigned int i;
@@ -251,15 +279,21 @@ SR_PRIV int ch32_usb_stream_stop(struct sr_dev_inst *sdi)
 	 * undefined behaviour。取消完成回调由事件线程（sr_hotplug / 会话
 	 * USB 事件源）派发，这里等 pending 归零再释放。设备失联时最多等
 	 * 1s；超时宁可泄漏也不能 free，否则回调会踩已释放内存（实测会触发
-	 * darwin_async_io_callback 空指针 / libusb actual_length 断言 abort）。 */
+	 * darwin_async_io_callback 空指针 / libusb actual_length 断言 abort）。
+	 *
+	 * 注意：这段等待只能在结束收尾里用（acquisition_stop / 新采集开始）。
+	 * 绝不能放进采集运行中的数据回调——那边会递归进事件循环，把会话
+	 * 提前跑完。见 ch32h417_handle_stream_data()。 */
 	deadline = g_get_monotonic_time() + 1000 * G_TIME_SPAN_MILLISECOND;
 	while ((left = g_atomic_int_get(&devc->stream.pending)) > 0 &&
 	       g_get_monotonic_time() < deadline) {
 		struct timeval tv = { 0, 5 * 1000 };
 		int done = 0;
 
-		/* 有独立事件线程时这里是空转；没有时由本函数把回调泵出来。 */
-		if (devc->sr_ctx && devc->sr_ctx->libusb_ctx)
+		/* 有独立事件线程时这里是空转；没有时由本函数把回调泵出来。
+		 * 关设备路径（dev_close）必须传 pump=FALSE：那里 sdi 马上就要被
+		 * std_dev_clear() 释放，取消回调再拿 sdi->priv 就是 UAF。 */
+		if (pump_events && devc->sr_ctx && devc->sr_ctx->libusb_ctx)
 			libusb_handle_events_timeout_completed(
 					devc->sr_ctx->libusb_ctx, &tv, &done);
 		else
@@ -290,6 +324,52 @@ SR_PRIV int ch32_usb_stream_stop(struct sr_dev_inst *sdi)
 	devc->stream.num = 0;
 
 	return SR_OK;
+}
+
+SR_PRIV gboolean ch32_usb_stream_active(struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	gboolean active;
+
+	g_mutex_lock(&devc->mutex);
+	active = devc->stream.running;
+	g_mutex_unlock(&devc->mutex);
+
+	return active;
+}
+
+/*
+ * 数据通道报告了致命错误（设备被拔掉等）。返回 FALSE 表示环已经不在，
+ * 回调不该再 resubmit。
+ *
+ * 数据端点出 NO_DEVICE 时设备已经不在了，命令通道必然也发不出去，
+ * 此时保持流继续跑没有任何意义，反而会让设备侧持续推送。这里只置
+ * acq_aborted，由会话侧（acquisition_check_cb）统一走停止路径：
+ * 在这一层直接发停止命令会重入 libusb 事件处理 / 会话停止。
+ *
+ * 注意这里故意不处理 LIBUSB_TRANSFER_CANCELLED 之外的超时：采集中单个
+ * transfer 超时是常态，不能当停机。
+ */
+SR_PRIV gboolean ch32_usb_stream_failed(struct sr_dev_inst *sdi,
+		const char *what, int status)
+{
+	struct dev_context *devc = sdi->priv;
+	gboolean running;
+
+	/* 只有“设备没了”才算致命。采集中单个 transfer 超时（TIMED_OUT）
+	 * 是正常现象——设备这一小段时间没有数据——绝不能当停机。 */
+	if (status != LIBUSB_TRANSFER_NO_DEVICE)
+		return TRUE;
+
+	g_mutex_lock(&devc->mutex);
+	running = devc->stream.running;
+	if (running) {
+		devc->acq_aborted = TRUE;
+		sr_err("%s: device disconnected, aborting acquisition.", what);
+	}
+	g_mutex_unlock(&devc->mutex);
+
+	return running;
 }
 
 /* ------------------------------------------------------------------ */
