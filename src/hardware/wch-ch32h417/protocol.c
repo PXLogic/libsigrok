@@ -1168,17 +1168,66 @@ SR_PRIV int ch32h417_acquisition_start(const struct sr_dev_inst *sdi)
 			g_slist_free(devc->enabled_analog_channels);
 		devc->enabled_analog_channels = NULL;
 
-		int analog_count = 0;
+		/*
+		 * 参考 WeActStudio.U3LogicAnalyzer doc/protocol.md §3.2：
+		 * 两个模拟通道受 DMA 配置限制不能同时采集，硬件一次只能采一路
+		 * （CMD_SET_ADC_CHANNEL 选 0/1），0x83 上每样本 1 字节(8bit) 或
+		 * 2 字节(10bit)，流里没有通道标记。
+		 *
+		 * 单一事实来源是 devc->adc_channel（SR_CONF_ADC_CHANNEL）：
+		 * 参考项目 channels.cpp 在切换 ADC 通道时互斥地启用 A0/A1 并下发
+		 * SR_CONF_ADC_CHANNEL，驱动层面 enabled_analog_channels 恒为 1。
+		 * 下游 AnalogSnapshot::append_payload 按 meaning->channels 拆包：
+		 * 若这里声明多个通道而 data 只有单通道样本，会被当成多通道交织
+		 * 而越界读取，波形错乱。故这里始终只声明 adc_channel 对应的那一路，
+		 * 并把 sdi->channels 的 enabled 同步成互斥状态。
+		 *
+		 * 之前"取 UI 第一个 enabled 通道反推 adc_channel"的做法会覆盖
+		 * 用户在设备选项里选的 ADC Channel，导致选 A1 时仍采 A0。
+		 */
+		struct sr_channel *target = NULL;
+		int target_ordinal = (int)devc->adc_channel;
+		int analog_ordinal = 0;
+		int enabled_analog = 0;
 		for (GSList *l = sdi->channels; l; l = l->next) {
 			struct sr_channel *ch = l->data;
 			sr_dbg("  channel %p: type=%d, enabled=%d", ch, ch->type, ch->enabled);
-			if (ch->type == SR_CHANNEL_ANALOG && ch->enabled) {
-				devc->enabled_analog_channels = g_slist_append(
-					devc->enabled_analog_channels, ch);
-				analog_count++;
+			if (ch->type != SR_CHANNEL_ANALOG)
+				continue;
+			if (ch->enabled)
+				enabled_analog++;
+			if (analog_ordinal == target_ordinal)
+				target = ch;
+			analog_ordinal++;
+		}
+
+		if (!target) {
+			sr_err("ADC mode: SR_CONF_ADC_CHANNEL=%d has no matching analog channel.",
+				target_ordinal);
+			return SR_ERR_ARG;
+		}
+
+		if (enabled_analog != 1 || !target->enabled) {
+			sr_warn("ADC mode: %d analog channels enabled while hardware "
+				"adc_channel=%d ('%s'); enforcing single-channel selection.",
+				enabled_analog, target_ordinal, target->name);
+			analog_ordinal = 0;
+			for (GSList *l = sdi->channels; l; l = l->next) {
+				struct sr_channel *ch = l->data;
+				if (ch->type != SR_CHANNEL_ANALOG)
+					continue;
+				ch->enabled = (analog_ordinal == target_ordinal) ? TRUE : FALSE;
+				analog_ordinal++;
 			}
 		}
-		sr_dbg("  enabled_analog_channels count = %d", analog_count);
+
+		devc->enabled_analog_channels = g_slist_append(
+			devc->enabled_analog_channels, target);
+		int analog_count = 1;
+
+		sr_dbg("  enabled_analog_channels count = %d (channel '%s', "
+			"hardware adc_channel=%d)",
+			analog_count, target->name, (int)devc->adc_channel);
 
 		ret = ch32h417_stop_adc(sdi);
 		if (ret != SR_OK)
