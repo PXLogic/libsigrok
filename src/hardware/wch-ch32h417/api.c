@@ -61,6 +61,14 @@ static const uint32_t devopts[] = {
 	SR_CONF_NUM_LOGIC_CHANNELS | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_PATTERN_MODE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_THRESHOLD_VALUE_1 | SR_CONF_GET | SR_CONF_SET,
+	/* ADC 通道选择也必须在设备级 devopts 中声明。
+	 * config_list() 只在 cg != NULL 时返回 devopts_adc[]；而 PXView 的
+	 * DeviceOptions/DeviceAgent::get_config/set_config 全链路都不带 cg，
+	 * hwdriver.c check_key() 会因此直接拒绝该 key（SR_ERR_ARG），
+	 * 结果 ADC Channel 控件不显示、config_set 静默失败、devc->adc_channel
+	 * 永远停在默认的 0，UI 选 A1 仍采 A0。config_get/config_set 本身
+	 * 忽略 cg，所以设备级声明不会破坏 cg 路径。 */
+	SR_CONF_ADC_CHANNEL | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_HARDWARE_VERSION | SR_CONF_GET,
 	SR_CONF_USB_VERSION | SR_CONF_GET,
 };
@@ -379,10 +387,24 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	return std_scan_complete(di, devices);
 }
 
-/* 清理设备 */
+/* 清理设备：归还 scan() 时 libusb_ref_device() 拿到的引用。
+ * dev_close() 不再 unref（sdi 会被 PXView 缓存并重复 open/close），
+ * 真正的释放点只能在 sdi 销毁这里。 */
+static void dev_clear_helper(struct dev_context *devc)
+{
+	if (!devc)
+		return;
+
+	if (devc->usb_dev) {
+		libusb_unref_device(devc->usb_dev);
+		devc->usb_dev = NULL;
+	}
+}
+
 static int dev_clear(const struct sr_dev_driver *di)
 {
-	return std_dev_clear(di);
+	return std_dev_clear_with_callback(di,
+		(std_dev_clear_callback)dev_clear_helper);
 }
 
 /* 打开设备 */
@@ -457,10 +479,8 @@ static int dev_open(struct sr_dev_inst *sdi)
 /* 关闭设备 */
 static int dev_close(struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc;
 	struct sr_usb_dev_inst *usb;
 
-	devc = sdi->priv;
 	usb = sdi->conn;
 
 	if (!usb || !usb->devhdl)
@@ -472,11 +492,14 @@ static int dev_close(struct sr_dev_inst *sdi)
 	ch32_usb_stream_stop(sdi, FALSE);
 	ch32_usb_close(sdi);
 
-	/* 释放 scan() 中 libusb_ref_device() 的引用。 */
-	if (devc->usb_dev) {
-		libusb_unref_device(devc->usb_dev);
-		devc->usb_dev = NULL;
-	}
+	/* 注意：这里【不能】释放 scan() 中 libusb_ref_device() 的引用。
+	 * 上游 sigrok 的假设是 close 之后 sdi 立刻被销毁，但 PXView 会缓存
+	 * scanned_sdi（设备下拉列表），允许同一 sdi 被 close 后再次 dev_open
+	 * （例如从 CH32H417 切到 Demo device 再切回来）。过去在此处置 NULL，
+	 * 重开时 ch32_usb_open() 直接报 "usb_dev is NULL, cannot open."，
+	 * 用户看到的却是「设备没拔出却提示找不到设备」。
+	 * 引用改为一直保留到 sdi 销毁，由 dev_clear() 的 clear_helper 归还。
+	 */
 
 	return SR_OK;
 }
