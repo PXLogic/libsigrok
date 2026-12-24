@@ -18,6 +18,7 @@
  */
 
 #include <config.h>
+#include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -312,9 +313,15 @@ static gboolean stream_pxv_analog_data(struct sr_dev_inst *sdi)
 	struct sr_channel *ch_struct;
 	GSList *ch_list;
 	GSList *analog_ch_list = NULL;
-	int analog_count = 0;
+	int enabled_count = 0;
+	int file_ch_count = 0;
+	int *enabled_slot = NULL;
 	int unit_bytes;
 	uint8_t *buf;
+	uint8_t *out_buf;
+	uint64_t file_stride;
+	uint64_t out_stride;
+	uint64_t num_samples;
 
 	vdev = sdi->priv;
 
@@ -329,34 +336,62 @@ static gboolean stream_pxv_analog_data(struct sr_dev_inst *sdi)
 		sr_warn("analog_unit_bytes not set, assuming float (4 bytes).");
 	}
 
-	/* 收集所有 enabled analog 通道 */
+	/*
+	 * 落盘布局：AnalogSnapshot 按「全部 analog 通道」交织存放，
+	 * 即每样本 = file_ch_count * unit_bytes 字节，通道顺序即
+	 * sdi->channels 中 analog 通道的出现顺序（与 enabled 无关）。
+	 * StoreSession::save_analog 直接整块写出该缓冲。
+	 *
+	 * 因此这里必须按 file_ch_count 解算样本数，再从中抽出 enabled
+	 * 通道的槽位重新交织。若按 enabled_count 解读整块缓冲，
+	 * 在部分通道未启用时会把相邻通道的数据当成同一通道的连续样本，
+	 * 表现为逐样本交替的锯齿波。
+	 */
 	for (ch_list = sdi->channels; ch_list; ch_list = ch_list->next) {
 		ch_struct = ch_list->data;
-		if (ch_struct->type == SR_CHANNEL_ANALOG && ch_struct->enabled) {
+		if (ch_struct->type != SR_CHANNEL_ANALOG)
+			continue;
+		if (ch_struct->enabled) {
 			analog_ch_list = g_slist_append(analog_ch_list, ch_struct);
-			analog_count++;
+			enabled_slot = g_renew(int, enabled_slot, enabled_count + 1);
+			enabled_slot[enabled_count] = file_ch_count;
+			enabled_count++;
 		}
+		file_ch_count++;
 	}
-	if (analog_count <= 0) {
+	if (enabled_count <= 0 || file_ch_count <= 0) {
+		g_free(enabled_slot);
+		g_slist_free(analog_ch_list);
 		return FALSE;
+	}
+	if (vdev->num_analog_channels > 0 &&
+	    vdev->num_analog_channels != file_ch_count) {
+		sr_warn("header says %d analog channels but %d are present; "
+			"using %d for de-interleaving.",
+			vdev->num_analog_channels, file_ch_count, file_ch_count);
 	}
 
 	/* 读取 A-0/<block> 块（interleaved 多通道数据） */
 	snprintf(chunkname, sizeof(chunkname), "A-0/%d",
 			vdev->pxv_cur_analog_block);
-	if (zip_stat(vdev->archive, chunkname, 0, &zs) < 0)
+	if (zip_stat(vdev->archive, chunkname, 0, &zs) < 0) {
+		g_free(enabled_slot);
+		g_slist_free(analog_ch_list);
 		return FALSE;  /* 无更多 analog 块 → 完成 */
+	}
 
 	buf = g_malloc(zs.size);
 	zf = zip_fopen(vdev->archive, chunkname, 0);
 	if (!zf) {
 		g_free(buf);
+		g_free(enabled_slot);
 		g_slist_free(analog_ch_list);
 		return FALSE;
 	}
 	if (zip_fread(zf, buf, zs.size) != (int)zs.size) {
 		sr_warn("Short read on %s.", chunkname);
 		g_free(buf);
+		g_free(enabled_slot);
 		g_slist_free(analog_ch_list);
 		zip_fclose(zf);
 		vdev->pxv_cur_analog_block++;
@@ -365,8 +400,32 @@ static gboolean stream_pxv_analog_data(struct sr_dev_inst *sdi)
 	zip_fclose(zf);
 
 	/* 构造 SR_DF_ANALOG 包 */
-	int bytes_per_sample = unit_bytes * analog_count;
-	uint64_t num_samples = zs.size / bytes_per_sample;
+	file_stride = (uint64_t)unit_bytes * file_ch_count;
+	out_stride = (uint64_t)unit_bytes * enabled_count;
+	if (file_stride == 0 || zs.size % file_stride != 0) {
+		sr_warn("%s size %llu is not a multiple of the %llu-byte "
+			"interleaved sample size; trailing bytes ignored.",
+			chunkname, (unsigned long long)zs.size,
+			(unsigned long long)file_stride);
+	}
+	num_samples = file_stride ? zs.size / file_stride : 0;
+
+	if (enabled_count == file_ch_count) {
+		/* 全部通道都启用：落盘布局即所需布局，直接复用 */
+		out_buf = buf;
+	} else {
+		/* 只启用部分通道：从交织缓冲中抽出对应槽位重新交织 */
+		out_buf = g_malloc(num_samples * out_stride);
+		for (uint64_t s = 0; s < num_samples; s++) {
+			const uint8_t *src = buf + s * file_stride;
+			uint8_t *dst = out_buf + s * out_stride;
+			for (int k = 0; k < enabled_count; k++)
+				memcpy(dst + (size_t)k * unit_bytes,
+				       src + (size_t)enabled_slot[k] * unit_bytes,
+				       (size_t)unit_bytes);
+		}
+		g_free(buf);
+	}
 
 	packet.type = SR_DF_ANALOG;
 	packet.payload = &analog;
@@ -382,7 +441,7 @@ static gboolean stream_pxv_analog_data(struct sr_dev_inst *sdi)
 	analog.meaning->mq = SR_MQ_VOLTAGE;
 	analog.meaning->unit = SR_UNIT_VOLT;
 	analog.meaning->mqflags = SR_MQFLAG_DC;
-	analog.data = buf;
+	analog.data = out_buf;
 
 	vdev->bytes_read += zs.size;
 	sr_session_send(sdi, &packet);
@@ -390,7 +449,8 @@ static gboolean stream_pxv_analog_data(struct sr_dev_inst *sdi)
 	/* analog_ch_list 被 sr_session_send 消费后释放（归 sr_datafeed_analog 所有权） */
 	/* buf 归 sr_datafeed_analog 所有权，由接收方释放 */
 	/* 但实际 libsigrok 的 packet 发送是同步拷贝，需自行释放 */
-	g_free(buf);
+	g_free(out_buf);
+	g_free(enabled_slot);
 	g_slist_free(analog_ch_list);
 
 	vdev->pxv_cur_analog_block++;
