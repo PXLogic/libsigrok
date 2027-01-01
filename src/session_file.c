@@ -308,12 +308,16 @@ SR_API int sr_session_load(struct sr_context *ctx, const char *filename,
 			}
 			g_clear_error(&error);
 
-			/* Detect PXView 0-based probe naming (probe0 vs upstream probe1) */
-			gboolean probe_zero_based = g_key_file_has_key(kf,
+			/* PXView 文件头固定带 [version] 节，上游 sigrok 元数据没有；
+			 * PXView 的 probeN/analogN 始终从 0 开始编号且可非连续。
+			 * 仅凭是否存在 probe0 判断会误判未启用通道 0 的旧文件
+			 * （例如只启用通道 1/3 的 pxlogic 捕获），导致加载失败。 */
+			gboolean pxview_header = g_key_file_has_group(kf, "version");
+			gboolean probe_zero_based = pxview_header || g_key_file_has_key(kf,
 					sections[i], "probe0", NULL);
 
-			/* Detect PXView 0-based analog naming (analog0 vs upstream analog1) */
-			gboolean analog_zero_based = g_key_file_has_key(kf,
+			/* 同理，PXView 模拟通道也使用 0 起始编号 */
+			gboolean analog_zero_based = pxview_header || g_key_file_has_key(kf,
 					sections[i], "analog0", NULL);
 
 		for (j = 0; keys[j]; j++) {
